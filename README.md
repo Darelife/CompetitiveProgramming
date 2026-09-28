@@ -40,11 +40,17 @@ The repository keeps testcases in the CPH files under `.cph/`; `cp.py` reads tho
 # Run every testcase for a solution
 ./cprun Problems/A_1_D_Eraser.cpp
 
-# Run only testcase 2
-./cprun Problems/A_1_D_Eraser.cpp --case 2
+# Select individual cases and ranges (selectors can be repeated)
+./cprun Problems/A_1_D_Eraser.cpp --case 1,3-5 --case 9
+
+# Run everything except known troublesome cases, stopping at the first failure
+./cprun Problems/A_1_D_Eraser.cpp --skip 2,7 --stop-on-fail
+
+# Inspect testcase numbers/sizes without compiling
+./cprun Problems/A_1_D_Eraser.cpp --list
 ```
 
-The runner compiles with `g++ -std=c++17 -O2`, compares whitespace-separated output like competitive-programming judges, and prints a compact colored `AC`/`WA`/`TLE`/`RTE` summary. On a failed case it shows the input, expected output, and received output. (`run` is optional; the source path is the only required argument.) The executable launcher is `cprun`; it requires Python 3 and `g++` to be installed.
+The runner compiles with `g++ -std=c++17 -O2` and compares whitespace-separated output like competitive-programming judges. Useful debugging switches include `--show-all`, `--show-stderr`, `--shuffle --seed 42`, `--limit N`, `--verbose`, `--compile-only`, `--keep-binary`, and `--sanitize address,undefined`. Use `--show-input`, `--show-expected`, or `--show-output` independently when only one stream is useful. (`run` is optional; the source path is the only required argument.) The executable launcher is `cprun`; it requires Python 3 and `g++` to be installed.
 
 # Explanation
 - Starting from 25 June 2024, I will try to explain the code of all the qs i solve in markdown
