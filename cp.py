@@ -15,6 +15,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 USE_COLOR = sys.stdout.isatty()
+LOCAL_HOOK_MARKER = "CP_LOCAL_HOOKS_V1"
+GENERATOR_PROTOCOL = b"CP_GENERATED_V1"
+VALIDATOR_PROTOCOL = b"CP_VALIDATE_V1"
+
+
+class RunnerHookError(RuntimeError):
+    """A generator or validator failed independently of the contestant code."""
 
 
 def color(code: str, text: str) -> str:
@@ -38,6 +45,140 @@ def find_prob(source: Path) -> Path:
         except (OSError, json.JSONDecodeError):
             continue
     return exact[-1] if exact else candidates[-1]
+
+
+def has_local_hooks(source: Path) -> bool:
+    try:
+        return LOCAL_HOOK_MARKER in source.read_text(errors="replace")
+    except OSError:
+        return False
+
+
+def read_protocol_line(payload: bytes, position: int) -> tuple[str, int]:
+    end = payload.find(b"\n", position)
+    if end < 0:
+        raise RunnerHookError("truncated hook protocol")
+    try:
+        line = payload[position:end].decode("ascii")
+    except UnicodeDecodeError as error:
+        raise RunnerHookError("hook protocol contains a non-ASCII header or length") from error
+    return line, end + 1
+
+
+def read_protocol_blob(payload: bytes, position: int) -> tuple[bytes, int]:
+    length_text, position = read_protocol_line(payload, position)
+    try:
+        length = int(length_text)
+    except ValueError as error:
+        raise RunnerHookError(f"invalid hook payload length: {length_text!r}") from error
+    if length < 0:
+        raise RunnerHookError("hook payload length cannot be negative")
+    end = position + length
+    if end > len(payload):
+        raise RunnerHookError("truncated hook payload")
+    return payload[position:end], end
+
+
+def run_generator(
+    binary: Path,
+    seed: int,
+    generated_limit: int,
+    timeout_ms: int,
+) -> list[dict[str, str]]:
+    try:
+        result = subprocess.run(
+            [str(binary), "--cp-generate", str(seed)],
+            text=False,
+            capture_output=True,
+            timeout=timeout_ms / 1000,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RunnerHookError(f"generator timed out after {timeout_ms} ms") from error
+
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        suffix = f": {detail}" if detail else ""
+        raise RunnerHookError(f"generator exited with code {result.returncode}{suffix}")
+
+    payload = result.stdout
+    position = 0
+    header, position = read_protocol_line(payload, position)
+    if header.encode() != GENERATOR_PROTOCOL:
+        raise RunnerHookError(f"invalid generator protocol header: {header!r}")
+    count_text, position = read_protocol_line(payload, position)
+    try:
+        count = int(count_text)
+    except ValueError as error:
+        raise RunnerHookError(f"invalid generated testcase count: {count_text!r}") from error
+    if count < 0:
+        raise RunnerHookError("generated testcase count cannot be negative")
+    if count > generated_limit:
+        raise RunnerHookError(
+            f"generator returned {count} testcase(s), exceeding --generated-limit {generated_limit}"
+        )
+
+    tests: list[dict[str, str]] = []
+    for _ in range(count):
+        input_bytes, position = read_protocol_blob(payload, position)
+        answer_bytes, position = read_protocol_blob(payload, position)
+        try:
+            input_text = input_bytes.decode()
+            answer_text = answer_bytes.decode()
+        except UnicodeDecodeError as error:
+            raise RunnerHookError("generated tests must be valid UTF-8 text") from error
+        tests.append({"input": input_text, "output": answer_text})
+
+    if position != len(payload):
+        raise RunnerHookError("unexpected trailing bytes in generator response")
+    return tests
+
+
+def run_validator(
+    binary: Path,
+    input_text: str,
+    contestant_output: str,
+    timeout_ms: int,
+) -> tuple[str, float, str]:
+    input_bytes = input_text.encode()
+    output_bytes = contestant_output.encode()
+    request = (
+        VALIDATOR_PROTOCOL
+        + b"\n"
+        + str(len(input_bytes)).encode()
+        + b"\n"
+        + input_bytes
+        + str(len(output_bytes)).encode()
+        + b"\n"
+        + output_bytes
+    )
+    started = time.perf_counter()
+    try:
+        result = subprocess.run(
+            [str(binary), "--cp-validate"],
+            input=request,
+            text=False,
+            capture_output=True,
+            timeout=timeout_ms / 1000,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = (time.perf_counter() - started) * 1000
+        return "CHK", elapsed, f"validator timed out after {timeout_ms} ms"
+
+    elapsed = (time.perf_counter() - started) * 1000
+    detail = result.stderr.decode(errors="replace").strip()
+    if result.returncode == 0:
+        return "VALID", elapsed, detail
+    if result.returncode == 1:
+        return "INVALID", elapsed, detail
+    if result.returncode == 3:
+        return "DEFAULT", elapsed, detail
+
+    stdout_detail = result.stdout.decode(errors="replace").strip()
+    details = "; ".join(item for item in (detail, stdout_detail) if item)
+    suffix = f": {details}" if details else ""
+    return "CHK", elapsed, f"validator exited with code {result.returncode}{suffix}"
 
 
 def compact(value: str, limit: int = 500) -> str:
@@ -177,7 +318,18 @@ def build_parser() -> argparse.ArgumentParser:
     selection.add_argument("--shuffle", action="store_true", help="randomize selected testcase order")
     selection.add_argument("--seed", type=int, help="random seed for --shuffle (default: random)")
     selection.add_argument("--limit", type=int, metavar="N", help="run at most N selected testcases")
-    selection.add_argument("--stop-on-fail", action="store_true", help="stop after the first WA, RTE, or TLE")
+    selection.add_argument("--stop-on-fail", action="store_true", help="stop after the first WA, RTE, TLE, or checker error")
+
+    generation = parser.add_argument_group("in-source testcase hooks")
+    generation.add_argument("--no-generate", action="store_true", help="skip the in-source generated testcase hook")
+    generation.add_argument(
+        "--generated-limit", type=int, default=1000, metavar="N",
+        help="maximum generated testcases accepted from the source (default: 1000)",
+    )
+    generation.add_argument(
+        "--generator-seed", type=int, metavar="N",
+        help="seed passed to the in-source testcase generator (default: --seed or random)",
+    )
 
     display = parser.add_argument_group("output and diagnostics")
     display.add_argument("-q", "--quiet", action="store_true", help="print only the final summary")
@@ -232,35 +384,20 @@ def main() -> int:
         print(color("31", f"error: {error}"), file=sys.stderr)
         return 2
 
-    all_tests = problem.get("tests", [])
-    if not all_tests:
-        print(color("33", f"no testcases in {prob_path}"), file=sys.stderr)
-        return 2
+    all_tests = list(problem.get("tests", []))
+    local_hooks = has_local_hooks(source)
     if args.list:
+        if not all_tests:
+            print(color("33", f"no testcases in {prob_path}"), file=sys.stderr)
+            return 2
         print(f"{problem.get('name') or source.stem}: {len(all_tests)} testcase(s)")
         for number, test in enumerate(all_tests, 1):
             input_size = len(test.get("input", "").encode())
             output_size = len(test.get("output", "").encode())
             print(f"  case {number:<3} input {input_size:>6} bytes  expected {output_size:>6} bytes")
+        if local_hooks and not args.no_generate:
+            print("  note: generated testcase hooks run during a normal execution, not with --list")
         return 0
-
-    numbers = selected_numbers(len(all_tests), args.cases or [], args.skip)
-    invalid = [number for number in numbers if number > len(all_tests)]
-    requested = [number for group in (args.cases or []) for number in group]
-    invalid += [number for number in requested if number > len(all_tests)]
-    if invalid:
-        print(color("31", f"error: testcase must be between 1 and {len(all_tests)}"), file=sys.stderr)
-        return 2
-    if args.shuffle:
-        random.Random(args.seed).shuffle(numbers)
-    if args.limit is not None:
-        if args.limit < 1:
-            print(color("31", "error: --limit must be positive"), file=sys.stderr)
-            return 2
-        numbers = numbers[: args.limit]
-    if not numbers:
-        print(color("33", "no testcases selected (check --case and --skip)"), file=sys.stderr)
-        return 2
 
     timeout_ms = args.timeout or problem.get("timeLimit", 2000)
     sanitize_flags = []
@@ -278,8 +415,6 @@ def main() -> int:
     # problem title containing a newline from making the terminal look broken.
     print(color("1;36", title))
     print(color("2", f"problem: {prob_path.parent.parent}"))
-    if not args.quiet:
-        print(f"selected {len(numbers)}/{len(all_tests)} case(s), timeout {timeout_ms} ms")
 
     temp_context = tempfile.TemporaryDirectory(prefix="cp-run-")
     temp_dir = Path(temp_context.name)
@@ -302,6 +437,55 @@ def main() -> int:
         temp_context.cleanup()
         return 0
 
+    if args.generated_limit < 0:
+        print(color("31", "error: --generated-limit cannot be negative"), file=sys.stderr)
+        temp_context.cleanup()
+        return 2
+
+    if local_hooks and not args.no_generate:
+        generator_seed = args.generator_seed
+        if generator_seed is None:
+            generator_seed = args.seed
+        if generator_seed is None:
+            generator_seed = random.SystemRandom().randrange(1, 2**63)
+        try:
+            generated_tests = run_generator(binary, generator_seed, args.generated_limit, timeout_ms)
+        except RunnerHookError as error:
+            print(color("31", f"GENERATOR ERROR: {error}"), file=sys.stderr)
+            temp_context.cleanup()
+            return 1
+        all_tests.extend(generated_tests)
+        if generated_tests and not args.quiet:
+            print(f"generated {len(generated_tests)} testcase(s), seed {generator_seed}")
+
+    if not all_tests:
+        print(color("33", f"no testcases in {prob_path} and no generated testcases"), file=sys.stderr)
+        temp_context.cleanup()
+        return 2
+
+    numbers = selected_numbers(len(all_tests), args.cases or [], args.skip)
+    invalid = [number for number in numbers if number > len(all_tests)]
+    requested = [number for group in (args.cases or []) for number in group]
+    invalid += [number for number in requested if number > len(all_tests)]
+    if invalid:
+        print(color("31", f"error: testcase must be between 1 and {len(all_tests)}"), file=sys.stderr)
+        temp_context.cleanup()
+        return 2
+    if args.shuffle:
+        random.Random(args.seed).shuffle(numbers)
+    if args.limit is not None:
+        if args.limit < 1:
+            print(color("31", "error: --limit must be positive"), file=sys.stderr)
+            temp_context.cleanup()
+            return 2
+        numbers = numbers[: args.limit]
+    if not numbers:
+        print(color("33", "no testcases selected (check --case and --skip)"), file=sys.stderr)
+        temp_context.cleanup()
+        return 2
+    if not args.quiet:
+        print(f"selected {len(numbers)}/{len(all_tests)} case(s), timeout {timeout_ms} ms")
+
     passed = 0
     executed = 0
     results: list[dict] = []
@@ -310,6 +494,21 @@ def main() -> int:
             executed += 1
             test = all_tests[number - 1]
             status, elapsed, actual, expected, stderr = run_case(binary, test, timeout_ms)
+            if local_hooks and status in ("AC", "WA"):
+                validation_status, _validation_elapsed, validation_detail = run_validator(
+                    binary, test.get("input", ""), actual, timeout_ms
+                )
+                if validation_status == "VALID":
+                    status = "AC"
+                elif validation_status == "INVALID":
+                    status = "WA"
+                elif validation_status == "CHK":
+                    status = "CHK"
+                    stderr = validation_detail
+                elif validation_status == "DEFAULT":
+                    pass
+                if validation_detail and validation_status not in ("VALID", "DEFAULT"):
+                    stderr = validation_detail
             result_info = {
                 "number": number,
                 "status": status,
@@ -327,6 +526,8 @@ def main() -> int:
                 status_text = color("31", "✗ WA")
             elif status == "TLE":
                 status_text = color("33", "⏱ TLE")
+            elif status == "CHK":
+                status_text = color("31", "✗ CHK")
             else:
                 status_text = color("31", "✗ RTE")
             if not args.quiet:
@@ -339,7 +540,7 @@ def main() -> int:
                     print(stream("expected", expected, args.max_output, "32"))
                 if show_output or (failed and status == "WA"):
                     print(stream("received", actual, args.max_output, "31"))
-                if show_stderr or (failed and status in ("RTE", "TLE")):
+                if show_stderr or (failed and status in ("RTE", "TLE", "CHK")):
                     print(stream("debug (stderr)", stderr, args.max_output, "35"))
                 elif stderr and not args.quiet:
                     # cerr is deliberately separate from the judged stdout.

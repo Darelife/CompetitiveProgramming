@@ -13,6 +13,82 @@
 using namespace std;
 using namespace __gnu_pbds;
 
+#ifndef ONLINE_JUDGE
+// CP_LOCAL_HOOKS_V1
+// Protocol helpers are fixed infrastructure; only the two hooks near darelife() need editing.
+struct GeneratedTests {
+  vector<string> inputs;
+  vector<string> answers;
+};
+
+GeneratedTests generate_testcases(mt19937_64& rng);
+optional<bool> validate(const string& input, const string& contestant_output);
+
+namespace cp_local {
+  bool read_blob(string& value) {
+    string length_text;
+    if (!getline(cin, length_text)) return false;
+
+    size_t parsed = 0;
+    unsigned long long length;
+    try {
+      length = stoull(length_text, &parsed);
+    } catch (...) {
+      return false;
+    }
+    if (parsed != length_text.size() || length > numeric_limits<size_t>::max()) return false;
+
+    value.resize(static_cast<size_t>(length));
+    if (length == 0) return true;
+    cin.read(value.data(), static_cast<streamsize>(length));
+    return static_cast<unsigned long long>(cin.gcount()) == length;
+  }
+
+  void write_blob(const string& value) {
+    cout << value.size() << '\n';
+    cout.write(value.data(), static_cast<streamsize>(value.size()));
+  }
+
+  int32_t generate_mode(int32_t argc, char** argv) {
+    uint64_t seed = chrono::steady_clock::now().time_since_epoch().count();
+    if (argc >= 3) {
+      try {
+        seed = stoull(argv[2]);
+      } catch (...) {
+        cerr << "invalid generator seed\n";
+        return 2;
+      }
+    }
+
+    mt19937_64 rng(seed);
+    GeneratedTests tests = generate_testcases(rng);
+    if (tests.inputs.size() != tests.answers.size()) {
+      cerr << "generator returned different input and answer counts\n";
+      return 2;
+    }
+
+    cout << "CP_GENERATED_V1\n" << tests.inputs.size() << '\n';
+    for (size_t i = 0; i < tests.inputs.size(); i++) {
+      write_blob(tests.inputs[i]);
+      write_blob(tests.answers[i]);
+    }
+    return 0;
+  }
+
+  int32_t validate_mode() {
+    string header;
+    if (!getline(cin, header) || header != "CP_VALIDATE_V1") return 2;
+
+    string input, contestant_output;
+    if (!read_blob(input) || !read_blob(contestant_output)) return 2;
+
+    optional<bool> result = validate(input, contestant_output);
+    if (!result.has_value()) return 3;
+    return *result ? 0 : 1;
+  }
+}
+#endif
+
 #define int long long
 #define endl '\n'
 
@@ -293,13 +369,45 @@ public:
 // ft.query(7);
 // ft.query(2, 6);
 
+#ifndef ONLINE_JUDGE
+GeneratedTests generate_testcases(mt19937_64& rng) {
+  bool enabled = false; // Change this to true only for a problem using generated tests.
+  if (!enabled) return {};
+
+  GeneratedTests tests;
+  (void)rng;
+  return tests;
+}
+
+// nullopt keeps the normal whitespace-separated comparison.
+// true accepts the output and false rejects it.
+optional<bool> validate(const string& input, const string& contestant_output) {
+  bool enabled = false; // Change this to true only for a problem using a validator.
+  if (!enabled) return nullopt;
+
+  (void)input;
+  (void)contestant_output;
+  return false;
+}
+#endif
+
 void darelife() {
 
 }
 
-int32_t main() {
+int32_t main(int32_t argc, char** argv) {
   ios::sync_with_stdio(0);
   cin.tie(0);
+
+#ifndef ONLINE_JUDGE
+  if (argc >= 2 && string(argv[1]) == "--cp-generate")
+    return cp_local::generate_mode(argc, argv);
+  if (argc >= 2 && string(argv[1]) == "--cp-validate")
+    return cp_local::validate_mode();
+#else
+  (void)argc;
+  (void)argv;
+#endif
 
   int t = 1;
   bool in = true;
